@@ -14,6 +14,7 @@
   const MAX_VIEW_Z = 1850;       // Horizon draw distance
   const MIN_VIEW_Z = -90;        // Bottom screen clip behind squad
   const GATE_WORLD_H = 136;      // Tall upright 3D portal archway height
+  const CENTER_PILLAR_HALF_W = 14; // Solid 3D center divider post separating Left and Right doorways
   const MAX_BULLET_Z = 1320;     // Max forward firing range in world Z
 
   const LEGACY_ROAD_CENTER = 225;
@@ -287,6 +288,7 @@
         wx: 0,
         targetWx: 0,
         vx: 0,
+        lastSide: 'left',
         count: cfg.count,
         baseDamage: cfg.damage,
         damage: cfg.damage,
@@ -549,10 +551,65 @@
       }
     }
 
+    getCommittedSide() {
+      const sq = this.squad;
+      if (!sq) return 'left';
+      if (sq.targetWx < -6) return 'left';
+      if (sq.targetWx > 6) return 'right';
+      if (sq.wx < -4) return 'left';
+      if (sq.wx > 4) return 'right';
+      return sq.lastSide || 'left';
+    }
+
+    findGateNearSquad() {
+      for (let i = 0; i < this.gates.length; i++) {
+        const g = this.gates[i];
+        const rz = g.z - this.distance;
+        if (rz >= -55 && rz <= 135) return g;
+      }
+      return null;
+    }
+
     updateSquad(dt, allowFire) {
       const sq = this.squad;
       const prevWx = sq.wx;
-      sq.wx = lerp(sq.wx, sq.targetWx, 1 - Math.exp(-26 * dt));
+
+      // Track player's latest intentional lane lean with hysteresis
+      if (sq.targetWx < -6) sq.lastSide = 'left';
+      else if (sq.targetWx > 6) sq.lastSide = 'right';
+
+      // Physical center-divider pillar deflection when passing through a gate archway
+      const nearGate = this.state === 'playing' ? this.findGateNearSquad() : null;
+      let effectiveTargetWx = sq.targetWx;
+      let lockedDoorSide = null;
+
+      if (nearGate) {
+        const rz = nearGate.z - this.distance;
+        const minCenterClear = 36;
+        if (nearGate.resolved) {
+          // Once past the threshold, keep squad on its chosen side until clear of the center pillar
+          lockedDoorSide = nearGate.chosenSide;
+          if (rz >= -38) {
+            if (lockedDoorSide === 'left' && effectiveTargetWx > -minCenterClear) {
+              effectiveTargetWx = -minCenterClear;
+            } else if (lockedDoorSide === 'right' && effectiveTargetWx < minCenterClear) {
+              effectiveTargetWx = minCenterClear;
+            }
+          }
+        } else if (rz <= 115 && rz >= -10) {
+          // Before crossing: allow free Left<->Right switching, but deflect away from the dead-center pillar!
+          lockedDoorSide = this.getCommittedSide();
+          if (Math.abs(effectiveTargetWx) < minCenterClear) {
+            effectiveTargetWx = lockedDoorSide === 'left' ? -minCenterClear : minCenterClear;
+          }
+          // When entering the doorway frame (rz <= 36), commit targetWx cleanly outside the center pillar
+          if (rz <= 36 && Math.abs(sq.targetWx) < minCenterClear) {
+            sq.targetWx = lockedDoorSide === 'left' ? -minCenterClear : minCenterClear;
+          }
+        }
+      }
+
+      sq.wx = lerp(sq.wx, effectiveTargetWx, 1 - Math.exp(-26 * dt));
       sq.vx = (sq.wx - prevWx) / Math.max(dt, 0.001);
 
       if (sq.badgePop > 0) sq.badgePop = Math.max(0, sq.badgePop - dt * 3.8);
@@ -569,8 +626,22 @@
         if (slot.owx > 0 && slot.owx > maxRight) maxRight = slot.owx;
       }
 
-      const availLeft = Math.max(10, sq.wx - (-ROAD_HALF_W + 18));
-      const availRight = Math.max(10, (ROAD_HALF_W - 18) - sq.wx);
+      // Funnel all soldiers strictly inside ONE single doorway when passing a gate (never straddling both!)
+      let leftWall = -ROAD_HALF_W + 18;
+      let rightWall = ROAD_HALF_W - 18;
+      if (nearGate && lockedDoorSide) {
+        const rz = nearGate.z - this.distance;
+        if (rz <= 115 && rz >= -48) {
+          if (lockedDoorSide === 'left') {
+            rightWall = -(CENTER_PILLAR_HALF_W + 8);
+          } else {
+            leftWall = CENTER_PILLAR_HALF_W + 8;
+          }
+        }
+      }
+
+      const availLeft = Math.max(8, sq.wx - leftWall);
+      const availRight = Math.max(8, rightWall - sq.wx);
       const scaleLeft = Math.min(1, availLeft / maxLeft);
       const scaleRight = Math.min(1, availRight / maxRight);
 
@@ -579,7 +650,7 @@
         const m = sq.members[i];
         const slot = slots[i];
         const compressedOwx = slot.owx < 0 ? slot.owx * scaleLeft : slot.owx * scaleRight;
-        m.owx = lerp(m.owx, compressedOwx, 1 - Math.exp(-14 * dt));
+        m.owx = lerp(m.owx, compressedOwx, 1 - Math.exp(-16 * dt));
         m.oz = lerp(m.oz, slot.oz, 1 - Math.exp(-14 * dt));
         m.animFrame = (m.animFrame + runFps * dt) % 4;
         if (m.pop < 1) {
@@ -681,7 +752,7 @@
 
         const relZ = pair.z - this.distance;
         if (!pair.resolved && relZ <= 12) {
-          const side = this.squad.wx < 0 ? 'left' : 'right';
+          const side = this.squad.wx < 0 ? 'left' : this.squad.wx > 0 ? 'right' : this.getCommittedSide();
           this.resolveGate(pair, side);
         }
       }
@@ -1767,9 +1838,9 @@
       const nearestGate = this.findNearestUnresolvedGate();
       if (nearestGate && this.state === 'playing') {
         const gRelZ = nearestGate.z - this.distance;
-        const isLeft = this.squad.wx < 0;
-        const x0 = isLeft ? -ROAD_HALF_W + 10 : 6;
-        const x1 = isLeft ? -6 : ROAD_HALF_W - 10;
+        const isLeft = this.getCommittedSide() === 'left';
+        const x0 = isLeft ? -ROAD_HALF_W + 10 : CENTER_PILLAR_HALF_W + 2;
+        const x1 = isLeft ? -(CENTER_PILLAR_HALF_W + 2) : ROAD_HALF_W - 10;
         const a = project(x0, 1, Math.min(gRelZ, 900));
         const b = project(x1, 1, Math.min(gRelZ, 900));
         const c = project(x1, 1, 20);
@@ -1946,16 +2017,20 @@
 
     draw3DGate(ctx, pair, relZ, isNearest) {
       const pBaseL = project(-ROAD_HALF_W + 4, 0, relZ);
+      const pBaseCL = project(-CENTER_PILLAR_HALF_W, 0, relZ);
       const pBaseC = project(0, 0, relZ);
+      const pBaseCR = project(CENTER_PILLAR_HALF_W, 0, relZ);
       const pBaseR = project(ROAD_HALF_W - 4, 0, relZ);
       const pTopL = project(-ROAD_HALF_W + 4, GATE_WORLD_H, relZ);
+      const pTopCL = project(-CENTER_PILLAR_HALF_W, GATE_WORLD_H, relZ);
       const pTopC = project(0, GATE_WORLD_H, relZ);
+      const pTopCR = project(CENTER_PILLAR_HALF_W, GATE_WORLD_H, relZ);
       const pTopR = project(ROAD_HALF_W - 4, GATE_WORLD_H, relZ);
-      if (!pBaseL || !pBaseC || !pBaseR || !pTopL || !pTopC || !pTopR) return;
+      if (!pBaseL || !pBaseCL || !pBaseC || !pBaseCR || !pBaseR || !pTopL || !pTopCL || !pTopC || !pTopCR || !pTopR) return;
 
       const scale = pBaseC.scale;
       const fogAlpha = clamp(1 - Math.max(0, relZ - 1200) / 700, 0.15, 1);
-      const aimedSide = this.squad && this.squad.wx < 0 ? 'left' : 'right';
+      const aimedSide = this.getCommittedSide();
 
       ctx.save();
       ctx.globalAlpha = fogAlpha;
@@ -1972,7 +2047,44 @@
 
         ctx.save();
         if (pair.resolved) {
-          ctx.globalAlpha = fogAlpha * (wasChosen ? Math.max(0, pair.flashTimer * 2.1) : 0.16);
+          if (wasChosen) {
+            // Chosen doorway bursts bright and shatters open!
+            if (pair.flashTimer <= 0) {
+              ctx.restore();
+              return;
+            }
+            ctx.globalAlpha = fogAlpha * Math.min(1, pair.flashTimer * 3.4);
+          } else {
+            // Unchosen doorway stays visibly standing as a darkened LOCKED shutter!
+            ctx.globalAlpha = fogAlpha * 0.88;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+            ctx.fillRect(x0, yTop, w, h);
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+            ctx.lineWidth = Math.max(1.5, 2.5 * scale);
+            ctx.strokeRect(x0 + 1, yTop + 1, w - 2, h - 2);
+            // Crossed shutter bars showing this gate was NOT taken
+            ctx.strokeStyle = 'rgba(100, 116, 139, 0.42)';
+            ctx.beginPath();
+            ctx.moveTo(x0 + 4, yTop + 4);
+            ctx.lineTo(x1 - 4, yBot - 4);
+            ctx.moveTo(x1 - 4, yTop + 4);
+            ctx.lineTo(x0 + 4, yBot - 4);
+            ctx.stroke();
+
+            if (w > 34) {
+              const lockPx = clamp(Math.round(18 * scale), 10, 22);
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.font = `800 ${lockPx}px "PingFang SC", "HarmonyOS Sans SC", system-ui, sans-serif`;
+              ctx.fillStyle = 'rgba(203, 213, 225, 0.78)';
+              ctx.fillText('未选择', (x0 + x1) * 0.5, yTop + h * 0.48, w - 8);
+            }
+            ctx.restore();
+            return;
+          }
+        } else if (isNearest && !isAimed) {
+          // Slightly dim the non-aimed lane on the nearest gate to emphasize the committed choice
+          ctx.globalAlpha = fogAlpha * 0.76;
         }
 
         // Translucent lower energy glass doorway (monsters visibly emerge through it!)
@@ -2081,11 +2193,11 @@
         ctx.restore();
       };
 
-      const gap = Math.max(2, 4 * scale);
-      drawPortalHalf(pair.left, pBaseL.x + gap, pBaseC.x - gap * 0.5, pTopL.y, pBaseL.y, isNearest && aimedSide === 'left', pair.chosenSide === 'left');
-      drawPortalHalf(pair.right, pBaseC.x + gap * 0.5, pBaseR.x - gap, pTopR.y, pBaseR.y, isNearest && aimedSide === 'right', pair.chosenSide === 'right');
+      const gap = Math.max(1.5, 3 * scale);
+      drawPortalHalf(pair.left, pBaseL.x + gap, pBaseCL.x - gap * 0.5, pTopL.y, pBaseL.y, isNearest && aimedSide === 'left', pair.chosenSide === 'left');
+      drawPortalHalf(pair.right, pBaseCR.x + gap * 0.5, pBaseR.x - gap, pTopR.y, pBaseR.y, isNearest && aimedSide === 'right', pair.chosenSide === 'right');
 
-      // 3D Extruded Steel Arch Pillars (Left, Center, Right) + Overhead Crossbeam
+      // Outer Steel Arch Pillars (Left & Right)
       const pillarW = Math.max(2.5, 8.5 * scale);
       const drawPillar = (px, topY, botY) => {
         ctx.fillStyle = '#0f172a';
@@ -2094,8 +2206,31 @@
         ctx.fillRect(px - pillarW * 0.25, topY - 2 * scale, pillarW * 0.35, botY - topY + 2 * scale);
       };
       drawPillar(pBaseL.x, pTopL.y, pBaseL.y);
-      drawPillar(pBaseC.x, pTopC.y, pBaseC.y);
       drawPillar(pBaseR.x, pTopR.y, pBaseR.y);
+
+      // Thick 3D Solid Center Divider Pillar with Yellow-Black Hazard Stripes (physically blocks straddling!)
+      const cX0 = pBaseCL.x;
+      const cW = Math.max(5, pBaseCR.x - pBaseCL.x);
+      const cTopY = pTopC.y - 3 * scale;
+      const cH = pBaseC.y - cTopY + 3 * scale;
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(cX0, cTopY, cW, cH);
+
+      // Caution yellow hazard bands along lower center divider barrier
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(cX0 + 1, cTopY + cH * 0.38, Math.max(1, cW - 2), cH * 0.6);
+      ctx.clip();
+      ctx.fillStyle = '#facc15';
+      const stripeH = Math.max(4, 14 * scale);
+      for (let sy = cTopY + cH * 0.35; sy < cTopY + cH + stripeH; sy += stripeH * 2) {
+        ctx.fillRect(cX0, sy, cW, stripeH);
+      }
+      ctx.restore();
+
+      // Metallic highlight bevel on center pillar
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.fillRect(cX0 + 1, cTopY, Math.max(1, cW * 0.22), cH);
 
       // Top dark titanium arch beam
       ctx.fillStyle = '#1e293b';
